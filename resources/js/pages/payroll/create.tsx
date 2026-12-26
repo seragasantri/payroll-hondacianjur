@@ -341,27 +341,15 @@ export default function PayrollCreate({
         const initial: Record<number, any> = {};
         employees.forEach(emp => {
             const tunjanganObj: Record<string, { perusahaan: number; karyawan: number }> = {};
-            // Get gaji_pokok from payroll or employee default
-            const gajiPokok = emp.payroll?.gaji_pokok || emp.gaji_pokok || 0;
-            // Use tunjanganList to get the percentages
-            const tunjanganListMap: Record<number, { perusahaan: number; karyawan: number }> = {};
-            tunjanganList?.forEach((t: TunjanganList) => {
-                tunjanganListMap[t.id] = {
-                    perusahaan: Number(t.perusahaan) || 0,
-                    karyawan: Number(t.karyawan) || 0
-                };
-            });
             if (Array.isArray(emp.tunjangan)) {
                 emp.tunjangan.forEach((t: TunjanganItem) => {
                     // Ensure id is converted to string for consistent key access
                     const key = String(Number(t.id));
-                    // Get percentages from tunjanganList (not from stored tunjangan values)
-                    const pct = tunjanganListMap[t.id] || { perusahaan: 0, karyawan: 0 };
-                    const perusahaanVal = Math.round(gajiPokok * pct.perusahaan / 100);
-                    const karyawanVal = Math.round(gajiPokok * pct.karyawan / 100);
+                    // Backend sends the saved amounts (including manual edits) and only falls back to
+                    // percentage x gaji pokok for tunjangan that were never saved, so use them as-is.
                     tunjanganObj[key] = {
-                        perusahaan: perusahaanVal,
-                        karyawan: karyawanVal
+                        perusahaan: Number(t.perusahaan) || 0,
+                        karyawan: Number(t.karyawan) || 0
                     };
                 });
             }
@@ -932,7 +920,9 @@ export default function PayrollCreate({
                                                         const formatted = formatRupiahInput(e.target.value);
                                                         const newGaji = parseRupiah(formatted);
                                                         const newTunjangan: Record<string, { perusahaan: number; karyawan: number }> = {};
-                                                        tunjanganList.forEach((tunjangan) => {
+                                                        // Only tunjangan enabled by the employee's checkboxes; recomputing all of
+                                                        // them used to add BPJS to employees who are not enrolled.
+                                                        tunjanganList.filter((tunjangan) => isTunjanganEnabled(employee, Number(tunjangan.id))).forEach((tunjangan) => {
                                                             const key = String(Number(tunjangan.id));
                                                             const perusahaanPct = Number(tunjangan.perusahaan) || 0;
                                                             const karyawanPct = Number(tunjangan.karyawan) || 0;

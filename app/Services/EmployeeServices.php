@@ -169,8 +169,16 @@ class EmployeeServices
                 $employeeData['kjt'] = '0';
             }
 
+            $tunjanganCheckbox = array_values(PayrollServices::TUNJANGAN_CHECKBOX);
+            $tunjanganBefore = array_map('boolval', $employee->only($tunjanganCheckbox));
+
             // Update employee
             $employee->update($employeeData);
+
+            // Checkbox tunjangan berubah: payroll draft ikut disesuaikan agar slip tidak memakai BPJS lama
+            if ($tunjanganBefore !== array_map('boolval', $employee->only($tunjanganCheckbox))) {
+                (new PayrollServices())->syncDraftTunjangan($employee);
+            }
 
             // Update associated user
             if ($employee->user) {

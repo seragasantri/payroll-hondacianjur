@@ -10,6 +10,7 @@ use App\Models\Payrolls;
 use App\Models\PayrollDetail;
 use App\Models\Tunjangan;
 use App\Services\PayrollServices;
+use App\Services\SlipGajiExport;
 use App\Services\TaxService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Gate;
@@ -163,7 +164,11 @@ class PayrollController extends Controller
             // Parse existing tunjangan data
             $existingTunjangan = [];
             if ($existing && $existing->tunjangan_lain) {
-                $existingTunjangan = json_decode($existing->tunjangan_lain, true) ?? [];
+                $decoded = json_decode($existing->tunjangan_lain, true) ?? [];
+                // Old rows stored a list of objects with an `id` key; newer rows store a map keyed by id.
+                $existingTunjangan = array_is_list($decoded)
+                    ? collect($decoded)->keyBy(fn ($t) => (string) ($t['id'] ?? 0))->all()
+                    : $decoded;
             }
 
             // Use existing payroll values if available, otherwise use employee defaults
@@ -206,13 +211,20 @@ class PayrollController extends Controller
                     if ($tunjanganId === '4' && !$tunjanganJkm) return null;
                     if ($tunjanganId === '5' && !$tunjanganPensiun) return null;
 
-                    // Always calculate from percentage using payroll's gajiPokok (not from stored values)
-                    $nilaiPerusahaan = $tunjangan->perusahaan > 0
-                        ? round($tunjangan->perusahaan / 100 * $gajiPokok)
-                        : 0;
-                    $nilaiKaryawan = $tunjangan->karyawan > 0
-                        ? round($tunjangan->karyawan / 100 * $gajiPokok)
-                        : 0;
+                    // Nilai yang sudah disimpan (termasuk hasil edit manual) dipakai apa adanya;
+                    // persentase x gaji pokok hanya untuk tunjangan yang belum pernah disimpan.
+                    $stored = $existingTunjangan[$tunjanganId] ?? null;
+                    if (is_array($stored)) {
+                        $nilaiPerusahaan = (float) ($stored['perusahaan'] ?? 0);
+                        $nilaiKaryawan = (float) ($stored['karyawan'] ?? 0);
+                    } else {
+                        $nilaiPerusahaan = $tunjangan->perusahaan > 0
+                            ? round($tunjangan->perusahaan / 100 * $gajiPokok)
+                            : 0;
+                        $nilaiKaryawan = $tunjangan->karyawan > 0
+                            ? round($tunjangan->karyawan / 100 * $gajiPokok)
+                            : 0;
+                    }
 
                     return [
                         'id' => $tunjangan->id,
@@ -337,6 +349,14 @@ class PayrollController extends Controller
             $totalTunjanganPerusahaanPajak = 0; // For tax calculation (exclude JHT & Pensiun)
             foreach ($tunjanganLainInput as $t) {
                 $tunjanganId = (string) ($t['id'] ?? 0);
+
+                // Jangan percaya daftar dari browser: halaman input yang dibuka sebelum checkbox
+                // karyawan dimatikan masih mengirim BPJS lama. Ikuti checkbox karyawan saat ini.
+                $checkbox = PayrollServices::TUNJANGAN_CHECKBOX[$tunjanganId] ?? null;
+                if ($checkbox && !$employee->$checkbox) {
+                    continue;
+                }
+
                 $tunjanganLain[$tunjanganId] = [
                     'perusahaan' => (float) ($t['perusahaan'] ?? 0),
                     'karyawan' => (float) ($t['karyawan'] ?? 0),
@@ -563,7 +583,7 @@ class PayrollController extends Controller
                     'perusahaan' => (float) $nilaiPerusahaan,
                     'karyawan' => (float) $nilaiKaryawan,
                 ];
-            })->filter();
+            })->filter()->values()->all();
 
             return Inertia::render('payroll/detail', [
                 'bulan' => $payrollHeader->bulan,
@@ -705,6 +725,288 @@ class PayrollController extends Controller
             'employees' => $employeesWithPayroll,
             'tunjanganList' => $tunjanganList
         ]);
+    }
+
+    /**
+     * Render a printable pay slip for one employee (browser print).
+     */
+    public function slip($bulan, $employeeId, Request $request)
+    {
+        $user = Auth::user();
+        $isUsersRole = $user->hasRole('users');
+
+        // The users role may only print its own slip; everyone else needs the payroll permission.
+        if ($isUsersRole) {
+            $ownEmployee = Employee::withTrashed()->where('user_id', $user->id)->first();
+            if (!$ownEmployee || (int) $ownEmployee->id !== (int) $employeeId) {
+                abort(403, 'Unauthorized');
+            }
+        } else {
+            Gate::authorize('viewAny', Payrolls::class);
+        }
+
+        $payrollHeader = $this->findSlipPayrollHeader($bulan, $request->get('status'));
+
+        $detail = PayrollDetail::where('payroll_id', $payrollHeader->id)
+            ->where('employee_id', $employeeId)
+            ->with([
+                'employee' => function ($query) {
+                    $query->withTrashed();
+                },
+                'employee.kantorCabang',
+                'employee.jabatan',
+            ])
+            ->first();
+
+        if (!$detail || !$detail->employee) {
+            abort(404, 'Data slip gaji tidak ditemukan!');
+        }
+
+        return view('payroll.slip', $this->slipData($detail, $payrollHeader) + [
+            'autoPrint' => !$request->boolean('preview'),
+            'rupiah' => fn ($value) => number_format((float) $value, 0, ',', '.'),
+        ]);
+    }
+
+    /**
+     * Download every pay slip of one payroll as a single PDF, one slip per page.
+     */
+    public function slipSemuaPdf($bulan, Request $request)
+    {
+        [$payrollHeader, $details] = $this->slipSemuaDetails($bulan, $request);
+
+        // Drawing a hundred-plus pages takes longer than an ordinary request.
+        set_time_limit(300);
+
+        $pdf = $this->slipGajiExport()->pdf(
+            $details->map(fn ($detail) => $this->slipData($detail, $payrollHeader))->all()
+        );
+
+        $filename = $this->slipSemuaFilename($payrollHeader) . '.pdf';
+
+        return response($pdf, 200, [
+            'Content-Type' => 'application/pdf',
+            'Content-Disposition' => "attachment; filename=\"{$filename}\"",
+        ]);
+    }
+
+    /**
+     * Download every pay slip of one payroll as a single Excel sheet, one slip per printed page.
+     */
+    public function slipSemuaExcel($bulan, Request $request)
+    {
+        [$payrollHeader, $details] = $this->slipSemuaDetails($bulan, $request);
+
+        set_time_limit(300);
+
+        $spreadsheet = $this->slipGajiExport()->excel(
+            $details->map(fn ($detail) => $this->slipData($detail, $payrollHeader))->all()
+        );
+
+        $filename = $this->slipSemuaFilename($payrollHeader) . '.xlsx';
+        $writer = \PhpOffice\PhpSpreadsheet\IOFactory::createWriter($spreadsheet, 'Xlsx');
+
+        return response()->streamDownload(function () use ($writer) {
+            $writer->save('php://output');
+        }, $filename, [
+            'Content-Type' => 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        ]);
+    }
+
+    private function slipGajiExport(): SlipGajiExport
+    {
+        return new SlipGajiExport('PUSAKA MITRA RAYA', public_path('assets/images/logo_2.png'));
+    }
+
+    /**
+     * Payroll header and all its slip rows (sorted by name) for the bulk slip downloads.
+     *
+     * Only for payroll staff: the users role can print just its own slip through slip().
+     */
+    private function slipSemuaDetails($bulan, Request $request): array
+    {
+        if (Auth::user()->hasRole('users')) {
+            abort(403, 'Unauthorized');
+        }
+        Gate::authorize('viewAny', Payrolls::class);
+
+        $payrollHeader = $this->findSlipPayrollHeader($bulan, $request->get('status'));
+
+        $details = PayrollDetail::where('payroll_id', $payrollHeader->id)
+            ->with([
+                'employee' => function ($query) {
+                    $query->withTrashed();
+                },
+                'employee.kantorCabang',
+                'employee.jabatan',
+            ])
+            ->get()
+            ->filter(fn ($detail) => $detail->employee)
+            ->sortBy(fn ($detail) => $detail->employee->nama, SORT_NATURAL | SORT_FLAG_CASE)
+            ->values();
+
+        if ($details->isEmpty()) {
+            abort(404, 'Belum ada data slip gaji untuk payroll ini!');
+        }
+
+        return [$payrollHeader, $details];
+    }
+
+    private function findSlipPayrollHeader($bulan, ?string $status): Payrolls
+    {
+        $payrollHeader = Payrolls::where('bulan', $bulan)
+            ->when($status && !str_starts_with($status, 'THR'), function ($query) use ($status) {
+                $query->where('status_pegawai', $status);
+            })
+            ->first();
+
+        if (!$payrollHeader) {
+            abort(404, 'Payroll tidak ditemukan!');
+        }
+
+        return $payrollHeader;
+    }
+
+    private function slipSemuaFilename(Payrolls $payrollHeader): string
+    {
+        $name = 'Slip Gaji ' . $this->formatPeriode($payrollHeader->bulan)
+            . ($payrollHeader->status_pegawai ? ' ' . $payrollHeader->status_pegawai : '');
+
+        return preg_replace('/[^A-Za-z0-9]+/', '_', trim($name));
+    }
+
+    /**
+     * Everything a pay slip shows, built from the saved payroll_details row.
+     *
+     * Every nominal comes from the saved payroll_details row - the same record the
+     * payroll list and the Excel exports read - so the slip can never drift from the
+     * stored data. The totals are recomputed here from exactly the lines that get
+     * printed, using the same formula as PayrollDetail::calculateTotals(), so a slip
+     * always balances instead of showing items that do not add up to its total.
+     */
+    private function slipData(PayrollDetail $detail, Payrolls $payrollHeader): array
+    {
+        $tunjangan = $this->slipTunjanganRows($detail);
+        $totalTunjanganPerusahaan = array_sum(array_column($tunjangan, 'perusahaan'));
+        $totalTunjanganKaryawan = array_sum(array_column($tunjangan, 'karyawan'));
+
+        $hariTidakMasuk = max(0, (int) $detail->hari_kerja - (int) $detail->hari_masuk);
+
+        $pendapatan = [
+            ['label' => 'GAJI POKOK', 'value' => (float) $detail->gaji_pokok],
+            ['label' => 'TUNJANGAN JABATAN', 'value' => (float) $detail->tunjangan_jabatan],
+            ['label' => 'INSENTIF BULANAN', 'value' => (float) $detail->insentif],
+            ['label' => 'UANG HADIR', 'value' => (float) $detail->uang_hadir],
+            ['label' => 'LEMBUR', 'value' => (float) $detail->lembur],
+            ['label' => 'REWARD', 'value' => (float) $detail->reward],
+            ['label' => 'LAIN-LAIN', 'value' => (float) $detail->lain_lain],
+        ];
+
+        $potongan = [
+            ['label' => 'TIDAK MASUK (' . $hariTidakMasuk . ' hari)', 'value' => (float) $detail->potongan_tidak_masuk],
+            ['label' => 'TERLAMBAT (' . (int) $detail->jam_terlambat . ' jam)', 'value' => (float) $detail->potongan_terlambat],
+            ['label' => 'PINJAMAN KARYAWAN', 'value' => (float) $detail->kasbon],
+            ['label' => 'PAJAK', 'value' => (float) $detail->pph21_amount],
+            ['label' => 'LAIN - LAIN', 'value' => (float) $detail->potongan_lain],
+        ];
+
+        $totalPendapatan = array_sum(array_column($pendapatan, 'value')) + $totalTunjanganPerusahaan;
+        $totalPotongan = array_sum(array_column($potongan, 'value'))
+            + $totalTunjanganPerusahaan
+            + $totalTunjanganKaryawan;
+
+        return [
+            'employee' => $detail->employee,
+            'periode' => $this->formatPeriode($payrollHeader->bulan),
+            'statusPegawai' => $payrollHeader->status_pegawai,
+            'tanggalMasuk' => $detail->employee->tanggal_mulai_kerja
+                ? \Carbon\Carbon::parse($detail->employee->tanggal_mulai_kerja)->format('d-m-Y')
+                : '-',
+            'pendapatan' => $pendapatan,
+            'potongan' => $potongan,
+            'tunjangan' => $tunjangan,
+            'totalPendapatan' => $totalPendapatan,
+            'totalPotongan' => $totalPotongan,
+            'gajiBersih' => $totalPendapatan - $totalPotongan,
+        ];
+    }
+
+    /**
+     * Tunjangan lines for a pay slip, read from the amounts stored with the payroll.
+     *
+     * A saved payroll is a historical record: what was stored at save time decides what
+     * the slip shows. The employee's current checkboxes are deliberately ignored here -
+     * toggling one later must not change a month that was already calculated, otherwise
+     * the printed lines stop matching the stored totals.
+     */
+    private function slipTunjanganRows(PayrollDetail $detail): array
+    {
+        $decoded = json_decode((string) $detail->tunjangan_lain, true);
+        if (!is_array($decoded)) {
+            return [];
+        }
+
+        // Old rows stored a list of objects with an `id` key; newer rows store a map keyed by id.
+        $stored = array_is_list($decoded)
+            ? collect($decoded)->keyBy(fn ($t) => (string) ($t['id'] ?? 0))->all()
+            : $decoded;
+
+        $tunjanganList = Tunjangan::orderByRaw("CASE
+            WHEN jenis_tunjangan = 'BPJS Kesehatan' THEN 1
+            WHEN jenis_tunjangan = 'JKK' THEN 2
+            WHEN jenis_tunjangan = 'JKM' THEN 3
+            WHEN jenis_tunjangan = 'JHT' THEN 4
+            WHEN jenis_tunjangan = 'Pensiun' THEN 5
+            ELSE 6 END")->get();
+
+        $rows = [];
+        foreach ($tunjanganList as $tunjangan) {
+            $key = (string) $tunjangan->id;
+            if (!isset($stored[$key]) || !is_array($stored[$key])) {
+                continue;
+            }
+
+            $perusahaan = (float) ($stored[$key]['perusahaan'] ?? 0);
+            $karyawan = (float) ($stored[$key]['karyawan'] ?? 0);
+
+            // Nothing was applied for this tunjangan; printing an empty Rp 0 line only adds noise.
+            if ($perusahaan == 0 && $karyawan == 0) {
+                continue;
+            }
+
+            $rows[] = [
+                'jenis' => $tunjangan->jenis_tunjangan,
+                'perusahaan' => $perusahaan,
+                'karyawan' => $karyawan,
+            ];
+        }
+
+        return $rows;
+    }
+
+    /**
+     * Turn a payroll period ("2026-03" or "THR 2026") into a human readable label.
+     */
+    private function formatPeriode(?string $bulan): string
+    {
+        if (!$bulan) {
+            return '-';
+        }
+
+        if (str_starts_with($bulan, 'THR')) {
+            return $bulan;
+        }
+
+        $parts = explode('-', $bulan);
+        if (count($parts) !== 2) {
+            return $bulan;
+        }
+
+        $monthNames = ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni',
+            'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
+        $index = (int) $parts[1] - 1;
+
+        return ($monthNames[$index] ?? $parts[1]) . ' ' . $parts[0];
     }
 
     /**
