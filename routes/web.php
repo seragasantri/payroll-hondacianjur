@@ -45,6 +45,9 @@ Route::middleware(['auth', 'verified'])->group(function () {
     Route::get('payroll/{bulan}/export-detail', [PayrollController::class, 'exportDetail'])->name('payroll.export-detail');
     Route::get('payroll/{bulan}/export-tunai', [PayrollController::class, 'exportTunai'])->name('payroll.export-tunai');
     Route::get('payroll/{bulan}/export-non-tunai', [PayrollController::class, 'exportNonTunai'])->name('payroll.export-non-tunai');
+    Route::get('payroll/{bulan}/slip/{employee}', [PayrollController::class, 'slip'])->name('payroll.slip');
+    Route::get('payroll/{bulan}/slip-semua/pdf', [PayrollController::class, 'slipSemuaPdf'])->name('payroll.slip-semua.pdf');
+    Route::get('payroll/{bulan}/slip-semua/excel', [PayrollController::class, 'slipSemuaExcel'])->name('payroll.slip-semua.excel');
     Route::get('payroll/{bulan}/edit', [PayrollController::class, 'edit'])->name('payroll.edit');
     Route::put('payroll/{bulan}', [PayrollController::class, 'update'])->name('payroll.update');
     Route::delete('payroll/{bulan}', [PayrollController::class, 'destroy'])->name('payroll.destroy');

@@ -74,14 +74,6 @@ const formatCurrency = (amount: number) => {
     }).format(amount || 0);
 };
 
-const formatRupiahTable = (amount: number) => {
-    const num = amount || 0;
-    const formatted = new Intl.NumberFormat('id-ID', {
-        minimumFractionDigits: 0,
-        maximumFractionDigits: 0,
-    }).format(num);
-    return `<span style="float: left;">Rp</span><span style="float: right;">${formatted}</span>`;
-};
 
 const formatRupiah = (value: number) => {
     return new Intl.NumberFormat('id-ID', {
@@ -90,14 +82,6 @@ const formatRupiah = (value: number) => {
         minimumFractionDigits: 0,
         maximumFractionDigits: 0,
     }).format(value || 0);
-};
-const formatDate = (dateString: string) => {
-    if (!dateString) return '-';
-    const date = new Date(dateString);
-    const day = String(date.getDate()).padStart(2, '0');
-    const month = String(date.getMonth() + 1).padStart(2, '0');
-    const year = date.getFullYear();
-    return `${day}-${month}-${year}`;
 };
 
 const formatBulan = (bulan: string) => {
@@ -131,6 +115,8 @@ const breadcrumbs: BreadcrumbItem[] = [
 export default function PayrollDetail({ bulan, status_pegawai, status, employees }: Props) {
     const { auth } = usePage().props;
     const isSuperAdmin = auth.user?.is_super_admin ?? false;
+    // Bulk slip downloads are for payroll staff; employees (users role) only print their own slip.
+    const canPrintAllSlips = !(auth.user?.roles ?? []).includes('users');
     const [expandedEmployee, setExpandedEmployee] = useState<number | null>(null);
 
     const isPublished = status === 'published';
@@ -154,288 +140,17 @@ export default function PayrollDetail({ bulan, status_pegawai, status, employees
         window.open(`/payroll/${bulan}/export-detail?${params.toString()}`, '_blank');
     };
 
+    // The slip is rendered by the backend (resources/views/payroll/slip.blade.php) straight
+    // from the saved payroll_details row, so the printed nominals always match the stored
+    // data instead of being re-derived here from props.
     const handlePrintSlip = (employee: Employee) => {
-        const printWindow = window.open('', '_blank', 'width=800,height=600');
-        if (!printWindow) return;
+        const params = new URLSearchParams({ status: status_pegawai });
+        window.open(`/payroll/${encodeURIComponent(bulan)}/slip/${employee.id}?${params.toString()}`, '_blank');
+    };
 
-        // Parse tunjangan_lain - handle both array (old format) and object (new format)
-        const tunjanganLainParsed = employee.payroll?.tunjangan_lain ? JSON.parse(employee.payroll.tunjangan_lain) : [];
-        // Convert to object with string keys if it's an array
-        const tunjanganLainRaw: Record<string, any> = Array.isArray(tunjanganLainParsed)
-            ? tunjanganLainParsed.reduce((acc: Record<string, any>, item: any) => {
-                acc[String(item.id)] = item;
-                return acc;
-            }, {})
-            : tunjanganLainParsed;
-
-        // Map tunjangan and filter based on employee checkbox settings
-        // Tunjangan IDs: 1=BPJS Kesehatan, 2=JHT, 3=JKK, 4=JKM, 5=Pensiun
-        // If bpjs_ketenagakerjaan is unchecked, don't show any bpjs-related tunjangan
-        const bpjsChecked = !!employee.bpjs_ketenagakerjaan;
-        const tunjanganList = (Array.isArray(employee.tunjangan) ? employee.tunjangan : [])
-            .filter(t => {
-                const id = String(t.id);
-                // If bpjs_ketenagakerjaan is not checked, don't show bpjs-related tunjangan
-                if (!bpjsChecked) return false;
-                // Filter based on checkbox settings - only show if explicitly checked
-                if (id === '1') return !!employee.tunjangan_bpjs_kes;
-                if (id === '2') return !!employee.tunjangan_jht;
-                if (id === '3') return !!employee.tunjangan_jkk;
-                if (id === '4') return !!employee.tunjangan_jkm;
-                if (id === '5') return !!employee.tunjangan_pensiun;
-                return true; // Other tunjangan always show
-            })
-            .map(t => {
-                const key = String(t.id);
-                const existing = tunjanganLainRaw[key];
-                return {
-                    ...t,
-                    perusahaan: existing?.perusahaan ?? t.perusahaan,
-                    karyawan: existing?.karyawan ?? t.karyawan
-                };
-            });
-
-        const html = `
-<!doctype html>
-<html>
-    <head>
-        <title>Slip Gaji - ${employee.nama}</title>
-        <style>
-            body {
-                font-family: Arial, sans-serif;
-                padding: 20px;
-                max-width: 800px;
-                margin: 0 auto;
-            }
-            .row { display: flex; }
-            .col-left { width: 50%; padding-right: 20px; }
-            .col-right { width: 50%; padding-left: 20px; }
-            table { border-collapse: collapse; width: 100%; }
-            td, th { padding: 3px 5px; }
-            .text-left { text-align: left; }
-            .text-right { text-align: right; }
-            .bold { font-weight: bold; }
-            .border-top { border-top: 1px solid #000; }
-            }
-            @page {
-                size: portrait;
-                margin: 10mm;
-            }
-            @media print {
-                body { padding: 0; }
-            }
-        </style>
-    </head>
-    <body>
-        <div style="margin-bottom: 20px;">
-            <div style="display: block">
-                <img src="/assets/images/logo_2.png" width="250" alt="Logo" />
-                <br />
-                <b>PUSAKA MITRA RAYA</b><br />
-                <b>SLIP GAJI</b><br />
-                <b>PERIODE </b>${formatBulan(bulan)}
-            </div>
-        </div>
-
-        <div class="row" style="margin-bottom: 20px;">
-            <div class="col-left">
-                <table style="width: 100%">
-                    <tr>
-                        <td class="text-left">NAMA</td>
-                        <td>:</td>
-                        <td class="text-left">${employee.nama || '-'}</td>
-                    </tr>
-                    <tr>
-                        <td class="text-left">NIP</td>
-                        <td>:</td>
-                        <td class="text-left">${employee.nip || '-'}</td>
-                    </tr>
-                     <tr>
-                        <td class="text-left">TGL MASUK</td>
-                        <td>:</td>
-                        <td class="text-left">${formatDate(employee.tanggal_mulai_kerja)}</td>
-                    </tr>
-                   
-                </table>
-            </div>
-            <div class="col-right">
-                <table style="width: 100%">
-                   
-                    <tr>
-                        <td class="text-left">STATUS</td>
-                        <td>:</td>
-                        <td class="text-left">${status_pegawai || '-'}</td>
-                    </tr>
-                   <tr>
-                        <td class="text-left">JABATAN</td>
-                        <td>:</td>
-                        <td class="text-left">${employee.jabatan || '-'}</td>
-                    </tr>
-                    <tr>
-                        <td class="text-left">KANTOR</td>
-                        <td>:</td>
-                        <td class="text-left">${employee.kantorCabang || '-'}</td>
-                    </tr>
-                </table>
-            </div>
-        </div>
-
-        <div class="row" style="margin-top: 20px;">
-            <div class="col-left">
-                <table style="width: 100%">
-                    <tr>
-                        <th class="text-left" colspan="3">PENDAPATAN</th>
-                    </tr>
-                    <tr>
-                        <td class="text-left">GAJI POKOK</td>
-                        <td>:</td>
-                        <td class="text-right">${formatRupiahTable(employee.gaji_pokok)}</td>
-                    </tr>
-                    <tr>
-                        <td class="text-left">TUNJANGAN JABATAN</td>
-                        <td>:</td>
-                        <td class="text-right">${formatRupiahTable(employee.tunjangan_jabatan)}</td>
-                    </tr>
-                    <tr>
-                        <td class="text-left">INSENTIF BULANAN</td>
-                        <td>:</td>
-                        <td class="text-right">${formatRupiahTable(employee.payroll?.insentif || 0)}</td>
-                    </tr>
-                    <tr>
-                        <td class="text-left">UANG HADIR</td>
-                        <td>:</td>
-                        <td class="text-right">${formatRupiahTable(employee.payroll?.uang_hadir || 0)}</td>
-                    </tr>
-                    <tr>
-                        <td class="text-left">LEMBUR</td>
-                        <td>:</td>
-                        <td class="text-right">${formatRupiahTable(employee.payroll?.lembur || 0)}</td>
-                    </tr>
-                    <tr>
-                        <td class="text-left">REWARD</td>
-                        <td>:</td>
-                        <td class="text-right">${formatRupiahTable(employee.payroll?.reward || 0)}</td>
-                    </tr>
-                    <tr>
-                        <td class="text-left">LAIN-LAIN</td>
-                        <td>:</td>
-                        <td class="text-right">${formatRupiahTable(employee.payroll?.lain_lain || 0)}</td>
-                    </tr>
-
-                </table>
-            </div>
-            <div class="col-right">
-                <table style="width: 100%">
-                    <tr>
-                        <th class="text-left" colspan="3">POTONGAN</th>
-                    </tr>
-                    <tr>
-                        <td class="text-left">TIDAK MASUK (${employee.payroll?.hari_kerja - employee.payroll?.hari_masuk || 0} hari)</td>
-                        <td>:</td>
-                        <td class="text-right">${formatRupiahTable(employee.payroll?.potongan_tidak_masuk || 0)}</td>
-                    </tr>
-                    <tr>
-                        <td class="text-left">TERLAMBAT (${employee.payroll?.jam_terlambat || 0} jam)</td>
-                        <td>:</td>
-                        <td class="text-right">${formatRupiahTable(employee.payroll?.potongan_terlambat || 0)}</td>
-                    </tr>
-                   
-                    <tr>
-                        <td class="text-left">PINJAMAN KARYAWAN</td>
-                        <td>:</td>
-                        <td class="text-right">${formatRupiahTable(employee.payroll?.kasbon || 0)}</td>
-                    </tr>
-
-                    <tr>
-                        <td class="text-left">PAJAK</td>
-                        <td>:</td>
-                        <td class="text-right">${formatRupiahTable(employee.payroll?.pph21_amount || 0)}</td>
-                    </tr>
-
-                     <tr>
-                        <td class="text-left">LAIN - LAIN</td>
-                        <td>:</td>
-                        <td class="text-right">${formatRupiahTable(employee.payroll?.potongan_lain || 0)}</td>
-                    </tr>
-                </table>
-            </div>
-        </div>
-
-          <div class="row" style="margin-top: 20px;">
-
-            <div class="col-left">
-                <table style="width: 100%">
-                  ${tunjanganList.length > 0 ? (
-                `
-                    <tr>
-                        <th class="text-left" colspan="3">TUNJANGAN PERUSAHAAN</th>
-                    </tr>
-                    `
-            ) : ''}
-                    ${tunjanganList.map((t: Tunjangan) => `
-                    <tr>
-                        <td class="text-left">${t.jenis}</td>
-                        <td>:</td>
-                        <td class="text-right">${formatRupiahTable(t.perusahaan)}</td>
-                    </tr>
-                    `).join('')}
-                </table>
-            </div>
-            <div class="col-right">
-                <table style="width: 100%">
-                    <tr>
-                        <td colspan="3">&nbsp;</td>
-                    </tr>
-
-                    ${tunjanganList.map((t: Tunjangan) => `
-                    <tr>
-                        <td class="text-left">${t.jenis}</td>
-                        <td>:</td>
-                        <td class="text-right">${formatRupiahTable((t.perusahaan || 0) + (t.karyawan || 0))}</td>
-                    </tr>
-                    `).join('')}
-
-                </table>
-            </div>
-        </div>
-
-        <div style="margin-top: 30px;">
-            <table style="width: 100%;">
-                <tr>
-                    <td class="text-left bold">TOTAL PENDAPATAN</td>
-                    <td>:</td>
-                    <td class="text-right">${formatRupiahTable(employee.payroll?.total_gaji || 0)}</td>
-                </tr>
-                <tr>
-                    <td class="text-left bold">TOTAL POTONGAN</td>
-                    <td>:</td>
-                    <td class="text-right">${formatRupiahTable(employee.payroll?.total_potongan || 0)}</td>
-                </tr>
-                <tr class="border-top">
-                    <td class="text-left bold">GAJI DITERIMA</td>
-                    <td>:</td>
-                    <td class="text-right bold">${formatRupiahTable(employee.payroll?.gaji_bersih || 0)}</td>
-                </tr>
-            </table>
-        </div>
-
-        <div style="margin-top: 40px; text-align: right;">
-            <p>Diterima oleh,</p>
-            <br /><br /><br />
-            <p>${employee.nama}</p>
-        </div>
-
-        <script>
-        window.onload = function() {
-            window.print();
-        }
-    </script>
-    </body>
-</html>
-        `;
-
-        printWindow.document.write(html);
-        printWindow.document.close();
+    const handleSlipSemua = (format: 'pdf' | 'excel') => {
+        const params = new URLSearchParams({ status: status_pegawai });
+        window.open(`/payroll/${encodeURIComponent(bulan)}/slip-semua/${format}?${params.toString()}`, '_blank');
     };
 
     const handleDownloadSlip = (employee: Employee) => {
@@ -484,7 +199,7 @@ export default function PayrollDetail({ bulan, status_pegawai, status, employees
                         </div>
                     </div>
 
-                    <div className="flex items-center gap-3">
+                    <div className="flex flex-wrap items-center gap-3">
                         <button
                             onClick={handleExportTunai}
                             className="inline-flex items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-red-500 to-red-600 hover:from-red-600 hover:to-red-700 px-4 py-2 text-sm font-medium text-white shadow-md shadow-red-500/20 transition-all duration-200 hover:shadow-lg hover:shadow-red-500/30 hover:scale-105 active:scale-95"
@@ -506,6 +221,26 @@ export default function PayrollDetail({ bulan, status_pegawai, status, employees
                             <Download className="size-4" />
                             Detail
                         </button>
+                        {canPrintAllSlips && employeesWithPayroll.length > 0 && (
+                            <>
+                                <button
+                                    onClick={() => handleSlipSemua('pdf')}
+                                    title="Unduh slip gaji semua karyawan dalam satu file PDF"
+                                    className="inline-flex items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-indigo-500 to-indigo-600 hover:from-indigo-600 hover:to-indigo-700 px-4 py-2 text-sm font-medium text-white shadow-md shadow-indigo-500/20 transition-all duration-200 hover:shadow-lg hover:shadow-indigo-500/30 hover:scale-105 active:scale-95"
+                                >
+                                    <Printer className="size-4" />
+                                    Slip Semua (PDF)
+                                </button>
+                                <button
+                                    onClick={() => handleSlipSemua('excel')}
+                                    title="Unduh slip gaji semua karyawan dalam satu file Excel"
+                                    className="inline-flex items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-emerald-500 to-emerald-600 hover:from-emerald-600 hover:to-emerald-700 px-4 py-2 text-sm font-medium text-white shadow-md shadow-emerald-500/20 transition-all duration-200 hover:shadow-lg hover:shadow-emerald-500/30 hover:scale-105 active:scale-95"
+                                >
+                                    <FileText className="size-4" />
+                                    Slip Semua (Excel)
+                                </button>
+                            </>
+                        )}
                     </div>
 
                 </div>
