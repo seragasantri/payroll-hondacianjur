@@ -204,3 +204,71 @@ test('nilai BPJS yang diedit lalu disimpan tetap muncul saat halaman input dibuk
             ->where('employees.0.tunjangan.1.perusahaan', fn ($value) => (float) $value === 3840.0)
         );
 });
+
+test('porsi karyawan BPJS yang diedit ikut tersimpan dan mengubah gaji bersih', function () {
+    $this->withoutVite();
+    $draft = ($this->makeDetail)('2026-09', 'draft');
+    expect((float) $draft->gaji_bersih)->toBe(436000.0);
+
+    $admin = User::factory()->create();
+    Spatie\Permission\Models\Role::create(['name' => 'Super Admin']);
+    $admin->assignRole('Super Admin');
+
+    // BPJS Kesehatan dihitung dari UMK, bukan gaji pokok: karyawan 16.000 -> 33.786
+    $this->actingAs($admin)->put('/payroll/2026-09', [
+        'status' => 'Pegawai Tetap',
+        'payroll' => [
+            $this->employee->id => [
+                'hari_kerja' => 22,
+                'hari_masuk' => 22,
+                'gaji_pokok' => 1600000,
+                'insentif' => 450000,
+                'kasbon' => 1550000,
+                'tunjangan' => [
+                    ['id' => 1, 'perusahaan' => 135145, 'karyawan' => 33786],
+                    ['id' => 2, 'perusahaan' => 59200, 'karyawan' => 32000],
+                    ['id' => 3, 'perusahaan' => 3840, 'karyawan' => 0],
+                    ['id' => 4, 'perusahaan' => 4800, 'karyawan' => 0],
+                    ['id' => 5, 'perusahaan' => 32000, 'karyawan' => 16000],
+                ],
+            ],
+        ],
+    ])->assertRedirect(route('payroll.index'));
+
+    $draft->refresh();
+    expect(json_decode($draft->tunjangan_lain, true)['1'])->toEqual(['perusahaan' => 135145, 'karyawan' => 33786])
+        ->and((float) $draft->gaji_bersih)->toBe(436000.0 - (33786 - 16000) - (float) $draft->pph21_amount);
+
+    $this->actingAs($admin)
+        ->get('/payroll/2026-09/edit?status=Pegawai%20Tetap')
+        ->assertOk()
+        ->assertInertia(fn ($page) => $page
+            ->component('payroll/create')
+            ->where('employees.0.tunjangan.0.jenis', 'BPJS Kesehatan')
+            ->where('employees.0.tunjangan.0.perusahaan', fn ($value) => (float) $value === 135145.0)
+            ->where('employees.0.tunjangan.0.karyawan', fn ($value) => (float) $value === 33786.0)
+        );
+});
+
+test('karyawan melihat nilai BPJS tersimpan di detail payroll, bukan hitungan persen', function () {
+    $this->withoutVite();
+    $published = ($this->makeDetail)('2026-08', 'published');
+    $tunjangan = json_decode($published->tunjangan_lain, true);
+    $tunjangan['1'] = ['perusahaan' => 135145, 'karyawan' => 33786];
+    $published->update(['tunjangan_lain' => json_encode($tunjangan)]);
+
+    Spatie\Permission\Models\Role::create(['name' => 'users']);
+    $user = User::find($this->employee->user_id);
+    $user->assignRole('users');
+
+    $this->actingAs($user)
+        ->get('/payroll/2026-08/detail?status=Pegawai%20Tetap')
+        ->assertOk()
+        ->assertInertia(fn ($page) => $page
+            ->component('payroll/detail')
+            ->has('employees', 1)
+            ->where('employees.0.tunjangan.0.jenis', 'BPJS Kesehatan')
+            ->where('employees.0.tunjangan.0.perusahaan', fn ($value) => (float) $value === 135145.0)
+            ->where('employees.0.tunjangan.0.karyawan', fn ($value) => (float) $value === 33786.0)
+        );
+});

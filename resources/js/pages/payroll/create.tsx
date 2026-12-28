@@ -860,10 +860,10 @@ export default function PayrollCreate({
 
                                     {/* Total TJ Karyawan */}
                                     {tunjanganCols.map((t: TunjanganList) => {
-                                        const karyawanPercent = t.karyawan || 0;
+                                        const tunjanganKey = String(Number(t.id));
                                         const totalTjKaryawan = sortedEmployees.reduce((sum, e) => {
                                             if (!isTunjanganEnabled(e, Number(t.id))) return sum;
-                                            return sum + Math.round(parseRupiah(String(formData[e.id]?.gaji_pokok || 0)) * karyawanPercent / 100);
+                                            return sum + (formData[e.id]?.tunjangan?.[tunjanganKey]?.karyawan || 0);
                                         }, 0);
                                         return (
                                             <td key={t.id + '_tj'} className="px-1 py-4 text-right text-sky-600 text-xs">
@@ -878,7 +878,7 @@ export default function PayrollCreate({
                                         const totalPotongan = sortedEmployees.reduce((sum, e) => {
                                             if (!isTunjanganEnabled(e, Number(t.id))) return sum;
                                             const perusahaan = formData[e.id]?.tunjangan?.[tunjanganKey]?.perusahaan || 0;
-                                            const tjKaryawan = Math.round(parseRupiah(String(formData[e.id]?.gaji_pokok || 0)) * (t.karyawan || 0) / 100);
+                                            const tjKaryawan = formData[e.id]?.tunjangan?.[tunjanganKey]?.karyawan || 0;
                                             return sum + perusahaan + tjKaryawan;
                                         }, 0);
                                         return (
@@ -1005,17 +1005,19 @@ export default function PayrollCreate({
                                                             disabled={!isEnabled}
                                                             onChange={(e) => {
                                                                 if (!isEnabled) return;
-                                                                const formatted = formatRupiahInput(e.target.value);
-                                                                const newValue = parseRupiah(formatted);
+                                                                const newValue = parseRupiah(formatRupiahInput(e.target.value));
+                                                                // Keep the karyawan share as it is (it can be edited too); it used to be
+                                                                // reset to percentage x gaji pokok on every keystroke here.
+                                                                const stored = formData[employee.id].tunjangan?.[tunjanganKey];
                                                                 const currentGaji = parseRupiah(String(formData[employee.id]?.gaji_pokok || 0));
-                                                                const newPotonganKaryawan = Math.round(currentGaji * (Number(t.karyawan) || 0) / 100);
+                                                                const karyawan = stored ? stored.karyawan : Math.round(currentGaji * (Number(t.karyawan) || 0) / 100);
                                                                 setFormData({
                                                                     ...formData,
                                                                     [employee.id]: {
                                                                         ...formData[employee.id],
                                                                         tunjangan: {
                                                                             ...formData[employee.id].tunjangan,
-                                                                            [tunjanganKey]: { perusahaan: newValue, karyawan: newPotonganKaryawan }
+                                                                            [tunjanganKey]: { perusahaan: newValue, karyawan }
                                                                         }
                                                                     }
                                                                 });
@@ -1088,14 +1090,37 @@ export default function PayrollCreate({
                                                 {formatCurrency(getCalculatedTax(employee.id))}
                                             </td>
 
-                                            {/* ✅ TJ Karyawan — tampilkan semua, disable jika tidak dicentang */}
+                                            {/* ✅ TJ Karyawan — bisa diedit, disable jika tidak dicentang */}
                                             {tunjanganCols.map((t: TunjanganList) => {
+                                                const tunjanganKey = String(Number(t.id));
                                                 const isEnabled = isTunjanganEnabled(employee, Number(t.id));
-                                                const gajiPokok = parseRupiah(String(formData[employee.id]?.gaji_pokok || 0));
-                                                const tjKaryawan = isEnabled ? Math.round(gajiPokok * (t.karyawan || 0) / 100) : 0;
+                                                const currentValue = isEnabled ? (formData[employee.id]?.tunjangan?.[tunjanganKey]?.karyawan || 0) : 0;
                                                 return (
-                                                    <td key={t.id + '_tj'} className={`px-1 py-3 text-right text-xs font-medium ${isEnabled ? 'bg-sky-50/30 dark:bg-sky-900/10 text-sky-700 dark:text-sky-400' : 'bg-gray-100 dark:bg-gray-800 text-gray-400'}`}>
-                                                        {formatCurrency(tjKaryawan)}
+                                                    <td key={t.id + '_tj'} className={`px-1 py-3 ${isEnabled ? 'bg-sky-50/30 dark:bg-sky-900/10' : 'bg-gray-100 dark:bg-gray-800'}`}>
+                                                        <input
+                                                            type="text"
+                                                            value={currentValue === 0 ? '' : formatRupiahInput(String(currentValue))}
+                                                            disabled={!isEnabled}
+                                                            onChange={(e) => {
+                                                                if (!isEnabled) return;
+                                                                const newValue = parseRupiah(formatRupiahInput(e.target.value));
+                                                                const stored = formData[employee.id].tunjangan?.[tunjanganKey];
+                                                                const currentGaji = parseRupiah(String(formData[employee.id]?.gaji_pokok || 0));
+                                                                const perusahaan = stored ? stored.perusahaan : Math.round(currentGaji * (Number(t.perusahaan) || 0) / 100);
+                                                                setFormData({
+                                                                    ...formData,
+                                                                    [employee.id]: {
+                                                                        ...formData[employee.id],
+                                                                        tunjangan: {
+                                                                            ...formData[employee.id].tunjangan,
+                                                                            [tunjanganKey]: { perusahaan, karyawan: newValue }
+                                                                        }
+                                                                    }
+                                                                });
+                                                            }}
+                                                            className={`w-20 px-1 py-1 text-right text-xs font-medium rounded border focus:outline-none ${isEnabled ? 'border-sky-200 dark:border-sky-800 bg-white dark:bg-gray-800 text-sky-700 dark:text-sky-400 focus:border-sky-500' : 'border-gray-200 dark:border-gray-700 bg-gray-100 dark:bg-gray-700 text-gray-400 cursor-not-allowed'}`}
+                                                            placeholder="0"
+                                                        />
                                                     </td>
                                                 );
                                             })}
@@ -1105,8 +1130,7 @@ export default function PayrollCreate({
                                                 const isEnabled = isTunjanganEnabled(employee, Number(t.id));
                                                 const tunjanganKey = String(Number(t.id));
                                                 const perusahaan = formData[employee.id]?.tunjangan?.[tunjanganKey]?.perusahaan || 0;
-                                                const gajiPokok = parseRupiah(String(formData[employee.id]?.gaji_pokok || 0));
-                                                const tjKaryawan = isEnabled ? Math.round(gajiPokok * (t.karyawan || 0) / 100) : 0;
+                                                const tjKaryawan = isEnabled ? (formData[employee.id]?.tunjangan?.[tunjanganKey]?.karyawan || 0) : 0;
                                                 return (
                                                     <td key={t.id + '_pot'} className={`px-1 py-3 text-right text-xs font-medium ${isEnabled ? 'bg-red-50/30 dark:bg-red-900/10 text-red-700 dark:text-red-400' : 'bg-gray-100 dark:bg-gray-800 text-gray-400'}`}>
                                                         {formatCurrency(perusahaan + tjKaryawan)}
