@@ -506,7 +506,11 @@ class PayrollController extends Controller
 
             $existingTunjangan = [];
             if ($payrollDetail && $payrollDetail->tunjangan_lain) {
-                $existingTunjangan = json_decode($payrollDetail->tunjangan_lain, true) ?? [];
+                $decoded = json_decode($payrollDetail->tunjangan_lain, true) ?? [];
+                // Old rows stored a list of objects with an `id` key; newer rows store a map keyed by id.
+                $existingTunjangan = array_is_list($decoded)
+                    ? collect($decoded)->keyBy(fn ($t) => (string) ($t['id'] ?? 0))->all()
+                    : $decoded;
             }
 
             // Use existing payroll values if available, otherwise use employee defaults
@@ -547,36 +551,16 @@ class PayrollController extends Controller
                 'tax_method' => $payrollDetail->tax_method,
                 'tax_rate_applied' => (float) $payrollDetail->tax_rate_applied,
             ] : null;
-            $employeeData['tunjangan'] = $tunjanganList->map(function ($tunjangan) use ($existingTunjangan, $employee, $gajiPokok) {
-                $tunjanganId = (string) $tunjangan->id;
-
-                // Get checkbox values
-                $bpjsChecked = $employee->bpjs_ketenagakerjaan ?? false;
-                $tunjanganBpjsKes = $employee->tunjangan_bpjs_kes ?? false;
-                $tunjanganJht = $employee->tunjangan_jht ?? false;
-                $tunjanganJkk = $employee->tunjangan_jkk ?? false;
-                $tunjanganJkm = $employee->tunjangan_jkm ?? false;
-                $tunjanganPensiun = $employee->tunjangan_pensiun ?? false;
-
-                // If bpjs_ketenagakerjaan is not checked, don't show any bpjs-related tunjangan
-                if (!$bpjsChecked) {
+            $employeeData['tunjangan'] = $tunjanganList->map(function ($tunjangan) use ($existingTunjangan, $payrollDetail) {
+                // Same as the staff view below: the saved payroll row decides, so the employee sees
+                // the amounts finance entered (including manual BPJS edits) and that the slip prints.
+                $stored = $existingTunjangan[(string) $tunjangan->id] ?? null;
+                if (!$payrollDetail || $stored === null) {
                     return null;
                 }
 
-                // Filter based on individual tunjangan checkbox settings
-                if ($tunjanganId === '1' && !$tunjanganBpjsKes) return null;
-                if ($tunjanganId === '2' && !$tunjanganJht) return null;
-                if ($tunjanganId === '3' && !$tunjanganJkk) return null;
-                if ($tunjanganId === '4' && !$tunjanganJkm) return null;
-                if ($tunjanganId === '5' && !$tunjanganPensiun) return null;
-
-                // Always calculate from percentage using payroll's gajiPokok (not from stored values)
-                $nilaiPerusahaan = $tunjangan->perusahaan > 0
-                    ? round($tunjangan->perusahaan / 100 * $gajiPokok)
-                    : 0;
-                $nilaiKaryawan = $tunjangan->karyawan > 0
-                    ? round($tunjangan->karyawan / 100 * $gajiPokok)
-                    : 0;
+                $nilaiPerusahaan = (float) ($stored['perusahaan'] ?? 0);
+                $nilaiKaryawan = (float) ($stored['karyawan'] ?? 0);
                 return [
                     'id' => $tunjangan->id,
                     'jenis' => $tunjangan->jenis_tunjangan,
