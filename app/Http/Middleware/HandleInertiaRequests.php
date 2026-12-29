@@ -2,11 +2,32 @@
 
 namespace App\Http\Middleware;
 
+use Closure;
 use Illuminate\Http\Request;
+use Inertia\Inertia;
 use Inertia\Middleware;
 
 class HandleInertiaRequests extends Middleware
 {
+    /**
+     * Inertia restores a page from browser history (Back button) without asking the server,
+     * so after saving, Back showed the form with the data from before the save, and saving
+     * that form again overwrote the new data with the old values. History is encrypted and
+     * cleared after every save, which makes Inertia reload such pages from the server.
+     */
+    public function handle(Request $request, Closure $next)
+    {
+        Inertia::encryptHistory();
+
+        $response = parent::handle($request, $next);
+
+        if (! $request->isMethodSafe() && $response->isRedirection()) {
+            Inertia::clearHistory();
+        }
+
+        return $response;
+    }
+
     /**
      * The root template that's loaded on the first page visit.
      *
